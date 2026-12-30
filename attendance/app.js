@@ -57,6 +57,8 @@ let backendSnapshotLoaded = false;
 let backendSnapshotScope = "";
 let annualSnapshotLoading = false;
 let lastBackendReadError = "";
+let selectedEventQuery = false;
+let eventReadGeneration = 0;
 
 const eventSelect = document.querySelector("#eventSelect");
 const publicEventSelect = document.querySelector("#publicEventSelect");
@@ -126,21 +128,12 @@ function setup() {
   loadBackendSnapshotFromGoogle().then(() => render());
 
   eventSelect.addEventListener("change", () => {
-    state.currentEventId = eventSelect.value;
-    syncEventFields();
-    syncPublicEventSelector();
-    saveState();
-    render();
+    selectEventAndLoad(eventSelect.value);
   });
 
   if (publicEventSelect) {
     publicEventSelect.addEventListener("change", () => {
-      state.currentEventId = publicEventSelect.value;
-      eventSelect.value = state.currentEventId;
-      syncEventFields();
-      syncPublicEventSelector();
-      saveState();
-      render();
+      selectEventAndLoad(publicEventSelect.value);
     });
   }
 
@@ -224,6 +217,7 @@ function setup() {
 
   guestForm.addEventListener("submit", (event) => {
     event.preventDefault();
+    if (backendRequiredButNotReady() || !currentEvent().onsiteOpen) return;
     if (!isGuestModeOpen()) return;
     if (activeSquad === "全部") {
       alert("請先選擇單一分隊，再新增臨時出席。");
@@ -283,9 +277,29 @@ function syncPublicEventSelector() {
   }
 }
 
+async function selectEventAndLoad(eventId) {
+  if (!state.events.some((event) => event.id === eventId)) return false;
+  selectedEventQuery = true;
+  eventReadGeneration += 1;
+  state.currentEventId = eventId;
+  eventSelect.value = eventId;
+  backendSnapshotLoaded = false;
+  backendSnapshotScope = "";
+  lastBackendReadError = "";
+  syncEventFields();
+  syncPublicEventSelector();
+  saveState();
+  render();
+  const loaded = await loadBackendSnapshotFromGoogle({ refresh: true });
+  if (state.currentEventId === eventId) render();
+  return loaded;
+}
+
 function loadBackendSnapshotFromGoogle(options = {}) {
   const url = normalize(DEFAULT_SCRIPT_URL || scriptUrl.value);
   if (!url) return Promise.resolve(false);
+  const generation = eventReadGeneration;
+  const requestedEventId = APP_MODE === "admin" || selectedEventQuery ? state.currentEventId : "";
   const scope = options.scope || (activeView === "annual" ? "all" : "current");
   const callbackName = `taoyiSnapshot${Date.now()}${Math.floor(Math.random() * 1000)}`;
   const script = document.createElement("script");
@@ -295,12 +309,28 @@ function loadBackendSnapshotFromGoogle(options = {}) {
       script.remove();
     };
     const timer = setTimeout(() => {
+      if (generation !== eventReadGeneration) {
+        cleanup();
+        resolve(false);
+        return;
+      }
       lastBackendReadError = "Google 後端讀取逾時，請稍後再按「重新讀取回覆」。若持續發生，請確認 Apps Script 已重新部署。";
       cleanup();
       resolve(false);
     }, BACKEND_READ_TIMEOUT_MS);
     window[callbackName] = (payload) => {
       clearTimeout(timer);
+      if (generation !== eventReadGeneration) {
+        cleanup();
+        resolve(false);
+        return;
+      }
+      if (payload?.ok && requestedEventId && payload.currentEventId !== requestedEventId) {
+        lastBackendReadError = "後端未回傳所選場次資料，請確認 Apps Script 已更新。";
+        cleanup();
+        resolve(false);
+        return;
+      }
       const isOk = Boolean(payload?.ok);
       const wasLoaded = backendSnapshotLoaded;
       if (isOk) {
@@ -328,12 +358,17 @@ function loadBackendSnapshotFromGoogle(options = {}) {
       endpoint.searchParams.set("callback", callbackName);
       endpoint.searchParams.set("appMode", APP_MODE);
       endpoint.searchParams.set("scope", scope);
-      if (APP_MODE === "admin") endpoint.searchParams.set("eventId", state.currentEventId);
+      if (requestedEventId) endpoint.searchParams.set("eventId", requestedEventId);
       if (options.refresh) endpoint.searchParams.set("refresh", "1");
       endpoint.searchParams.set("ts", String(Date.now()));
       script.src = endpoint.toString();
       script.onerror = () => {
         clearTimeout(timer);
+        if (generation !== eventReadGeneration) {
+          cleanup();
+          resolve(false);
+          return;
+        }
         lastBackendReadError = "Google 後端讀取失敗，請確認 Apps Script 部署網址可用且存取權限為「任何人」。";
         cleanup();
         resolve(false);
@@ -356,7 +391,7 @@ function triggerBackendSummaryRebuild() {
     const endpoint = new URL(url);
     endpoint.searchParams.set("action", "rebuildSummaries");
     endpoint.searchParams.set("appMode", APP_MODE);
-    if (APP_MODE === "admin") endpoint.searchParams.set("eventId", state.currentEventId);
+    if (APP_MODE === "admin" || selectedEventQuery) endpoint.searchParams.set("eventId", state.currentEventId);
     endpoint.searchParams.set("ts", String(Date.now()));
     fetch(endpoint.toString(), { method: "GET", mode: "no-cors", cache: "no-store" }).catch(() => {});
   } catch (error) {
@@ -1234,6 +1269,10 @@ function renderFamily() {
 }
 
 function renderCheckin() {
+  if (backendRequiredButNotReady()) {
+    renderBackendLoading();
+    return;
+  }
   if (activeEntrance === "育成鷹團" && !currentEvent().eagleSplit) activeEntrance = "育成會";
   if (!["全部", ...SQUADS[activeEntrance]].includes(activeSquad)) activeSquad = "全部";
   boardTitle.textContent = entranceLabel(activeEntrance);
@@ -1252,26 +1291,27 @@ function renderCheckin() {
   });
   renderCheckinPeriodTabs();
 
-  if (!currentEvent().onsiteOpen) {
-    checkinRecorderPanel.innerHTML = "";
-    checkinSubmitPanel.innerHTML = "";
-    checkinList.innerHTML = `<div class="empty-note">本場尚未開放現場點名。</div>`;
-    return;
-  }
-
+  const readOnly = !currentEvent().onsiteOpen;
   const confirmedSubmission = checkinSubmission();
   const pendingSubmission = pendingCheckinSubmission();
   const visibleSubmission = confirmedSubmission || pendingSubmission;
-  renderCheckinRecorderPanel(visibleSubmission);
-  renderCheckinSubmitPanel(visibleSubmission);
+  if (readOnly) {
+    checkinRecorderPanel.innerHTML = `<div class="empty-note">本場點名已關閉，僅供查閱。</div>`;
+    checkinSubmitPanel.innerHTML = "";
+  } else {
+    renderCheckinRecorderPanel(visibleSubmission);
+    renderCheckinSubmitPanel(visibleSubmission);
+  }
+  guestForm.hidden = readOnly;
+  guestForm.style.display = readOnly ? "none" : "";
   syncGuestFields();
   const members = currentCheckinMembers();
 
   if (!members.length) {
-    checkinList.innerHTML = `<div class="empty-note">這個入口目前沒有名單。若現場有人臨時出席，可直接在下方新增。</div>`;
+    checkinList.innerHTML = `<div class="empty-note">${readOnly ? "本場此入口沒有名單。" : "這個入口目前沒有名單。若現場有人臨時出席，可直接在下方新增。"}</div>`;
     return;
   }
-  checkinList.replaceChildren(...members.map((member) => renderPersonCard(member, "checkin", { locked: Boolean(visibleSubmission) })));
+  checkinList.replaceChildren(...members.map((member) => renderPersonCard(member, "checkin", { locked: readOnly || Boolean(visibleSubmission) })));
 }
 
 function renderCheckinPeriodTabs() {
